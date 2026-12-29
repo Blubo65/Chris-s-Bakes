@@ -22,15 +22,20 @@ jobs:
               raise SystemExit('Unexpected recipe count')
           changes = {}
           preserved = 0
+          skipped = []
           for p in pages:
               original = p.read_bytes().decode('utf-8')
               matches = []
               for m in pattern.finditer(original):
-                  obj = json.loads(m.group(2))
+                  try:
+                      obj = json.loads(m.group(2))
+                  except ValueError:
+                      continue
                   if isinstance(obj, dict) and obj.get('@type') == 'Recipe':
                       matches.append((m,obj))
               if len(matches) != 1:
-                  raise SystemExit(f'Expected one Recipe object: {p}')
+                  skipped.append(str(p))
+                  continue
               m, obj = matches[0]
               old = obj.get('keywords')
               if isinstance(old,str) and old.strip() or isinstance(old,list) and any(str(x).strip() for x in old):
@@ -63,7 +68,9 @@ jobs:
               changes[p] = original[:m.start(2)]+body+original[m.end(2):]
           for p, updated in changes.items():
               p.write_bytes(updated.encode('utf-8'))
-          print(f'Checked {len(pages)}; preserved {preserved}; updated {len(changes)}')
+          print(f'Checked {len(pages)}; preserved {preserved}; updated {len(changes)}; skipped {len(skipped)}')
+          for p in skipped:
+              print(f'REQUIRES MANUAL SCHEMA REVIEW: {p}')
           PY
       - name: Commit validated recipe changes
         run: |
