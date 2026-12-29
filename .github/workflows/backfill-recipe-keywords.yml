@@ -1,0 +1,76 @@
+name: Backfill missing recipe keywords
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/backfill-recipe-keywords.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit and backfill recipe JSON-LD
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          pattern = re.compile(r'(<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>)(.*?)(</script\s*>)', re.I|re.S)
+          pages = sorted(Path('recipes').glob('*/index.html'))
+          if len(pages) < 393:
+              raise SystemExit('Unexpected recipe count')
+          changes = {}
+          preserved = 0
+          for p in pages:
+              original = p.read_bytes().decode('utf-8')
+              matches = []
+              for m in pattern.finditer(original):
+                  obj = json.loads(m.group(2))
+                  if isinstance(obj, dict) and obj.get('@type') == 'Recipe':
+                      matches.append((m,obj))
+              if len(matches) != 1:
+                  raise SystemExit(f'Expected one Recipe object: {p}')
+              m, obj = matches[0]
+              old = obj.get('keywords')
+              if isinstance(old,str) and old.strip() or isinstance(old,list) and any(str(x).strip() for x in old):
+                  preserved += 1
+                  continue
+              if old not in (None, '', []) and not (isinstance(old,str) and not old.strip()):
+                  raise SystemExit(f'Unexpected keywords format: {p}')
+              name = obj['name'].strip()
+              desc = obj.get('description','')
+              steps = ' '.join(x.get('text','') for x in obj.get('recipeInstructions',[]) if isinstance(x,dict))
+              terms = [name.replace(',', '')]
+              evidence = ' '.join([name,desc,steps])
+              for regex, term in [(r'\bair[ -]fryer\b','air fryer'),(r'\bslow cooker\b','slow cooker'),(r'\bno[ -]bake\b','no bake'),(r'\bone[ -]pot\b','one pot'),(r'\bgluten[ -]free\b','gluten free'),(r'\bmake[ -]ahead\b','make ahead'),(r'\bpicnic\b','picnic'),(r'\blunchbox\b','lunchbox')]:
+                  if re.search(regex,evidence,re.I) and term.casefold() not in name.casefold():
+                      terms.append(term)
+              kw = ', '.join(terms)
+              encoded = json.dumps(kw,ensure_ascii=True).replace('<',r'\u003c')
+              body = m.group(2)
+              if 'keywords' in obj:
+                  rx = re.compile(r'("keywords"\s*:\s*)(null|"(?:\\.|[^"\\])*"|\[\s*\])')
+                  body,n = rx.subn(lambda x:x.group(1)+encoded,body)
+                  if n != 1:
+                      raise SystemExit(f'Cannot safely replace empty keywords: {p}')
+              else:
+                  body = re.sub(r'}(\s*)$',lambda x:', "keywords": '+encoded+'}'+x.group(1),body,count=1)
+              updated = json.loads(body)
+              assert updated.pop('keywords') == kw
+              obj.pop('keywords',None)
+              assert updated == obj, p
+              changes[p] = original[:m.start(2)]+body+original[m.end(2):]
+          for p, updated in changes.items():
+              p.write_bytes(updated.encode('utf-8'))
+          print(f'Checked {len(pages)}; preserved {preserved}; updated {len(changes)}')
+          PY
+      - name: Commit validated recipe changes
+        run: |
+          git diff --check
+          git add -- recipes/
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Backfill missing structured data keywords across recipe pages"
+          git push origin HEAD:main
